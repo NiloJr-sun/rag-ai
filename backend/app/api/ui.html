@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rag-ai</title>
+<!--
+  Stopgap UI until the Next.js app (T4). Served by FastAPI at /, so it calls
+  the API on the same origin: no CORS, no build step. Everything is rendered
+  with textContent, never innerHTML, because answers and chunks are untrusted.
+-->
+<style>
+  :root { color-scheme: light dark; --muted: #888; --line: #8884; --accent: #3b6fd8; }
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.3rem; margin: 0 0 1rem; }
+  h1 small { color: var(--muted); font-weight: normal; font-size: .8rem; margin-left: .5rem; }
+  form { display: flex; gap: .5rem; }
+  textarea { flex: 1; font: inherit; padding: .5rem; resize: vertical; min-height: 2.6rem; }
+  button { font: inherit; padding: .5rem 1rem; cursor: pointer; background: var(--accent); color: #fff; border: 0; border-radius: 4px; }
+  button:disabled { opacity: .5; cursor: wait; }
+  #answer { white-space: pre-wrap; margin: 1.25rem 0 .5rem; }
+  .meta, .status { color: var(--muted); font-size: .85rem; }
+  .error { color: #d33; }
+  .refusal { border-left: 3px solid #d90; padding-left: .75rem; }
+  details { border-top: 1px solid var(--line); padding: .4rem 0; }
+  summary { cursor: pointer; }
+  details p { white-space: pre-wrap; font-size: .9rem; margin: .4rem 0 0; }
+  section { margin-top: 2.5rem; border-top: 1px solid var(--line); padding-top: 1rem; }
+  section h2 { font-size: 1rem; margin: 0 0 .5rem; }
+</style>
+</head>
+<body>
+<h1>rag-ai <small id="ready">checking…</small></h1>
+
+<form id="ask">
+  <textarea id="question" placeholder="Ask about your documents… (Enter to send, Shift+Enter for a new line)" required></textarea>
+  <button id="askBtn">Ask</button>
+</form>
+
+<div id="answer"></div>
+<div id="meta" class="meta"></div>
+<div id="sources"></div>
+
+<section>
+  <h2>Add a document</h2>
+  <form id="upload">
+    <input type="file" id="file" accept=".txt,.md" required>
+    <button id="uploadBtn">Upload</button>
+  </form>
+  <p id="uploadStatus" class="status"></p>
+</section>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+async function call(path, options) {
+  const res = await fetch(path, options);
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    // FastAPI puts validation errors in a list and our own errors in a string.
+    const d = body.detail;
+    throw new Error(Array.isArray(d) ? d.map((e) => e.msg).join("; ") : d || res.statusText);
+  }
+  return body;
+}
+
+async function checkReady() {
+  try {
+    const r = await call("/health/ready");
+    const db = r.checks.database, ol = r.checks.ollama;
+    $("ready").textContent = r.ready
+      ? `ready · ${db.chunks} chunks`
+      : `not ready · database ${db.ok ? "ok" : "down"}, ollama ${ol.ok ? "ok" : "down"}`;
+  } catch (e) {
+    $("ready").textContent = "API unreachable";
+  }
+}
+
+$("question").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("ask").requestSubmit(); }
+});
+
+$("ask").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const question = $("question").value.trim();
+  if (!question) return;
+  $("askBtn").disabled = true;
+  $("answer").className = "";
+  $("answer").textContent = "Thinking…";
+  $("meta").textContent = "";
+  $("sources").replaceChildren();
+  try {
+    const r = await call("/ask", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ question }),
+    });
+    $("answer").textContent = r.answer;
+    if (r.is_refusal) $("answer").className = "refusal";
+    const parts = [`${r.seconds}s`, `${r.prompt_tokens} prompt / ${r.response_tokens} response tokens`];
+    if (r.search_query) parts.push(`searched for: “${r.search_query}”`);
+    $("meta").textContent = parts.join(" · ");
+    r.sources.forEach((s, i) => {
+      const d = document.createElement("details");
+      const sum = document.createElement("summary");
+      sum.textContent = `[${i + 1}] ${s.source} #${s.chunk_index} (${s.similarity.toFixed(3)})`;
+      const p = document.createElement("p");
+      p.textContent = s.content;
+      d.append(sum, p);
+      $("sources").append(d);
+    });
+  } catch (err) {
+    $("answer").className = "error";
+    $("answer").textContent = err.message;
+  } finally {
+    $("askBtn").disabled = false;
+  }
+});
+
+$("upload").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const file = $("file").files[0];
+  if (!file) return;
+  const form = new FormData();
+  form.append("file", file);
+  $("uploadBtn").disabled = true;
+  $("uploadStatus").className = "status";
+  $("uploadStatus").textContent = `Uploading ${file.name}…`;
+  try {
+    const r = await call("/documents", { method: "POST", body: form });
+    $("uploadStatus").textContent =
+      `${r.source}: ${r.chunks_stored} chunks stored` +
+      (r.chunks_failed ? `, ${r.chunks_failed} failed` : "") + ` in ${r.seconds}s`;
+    $("file").value = "";
+    checkReady();
+  } catch (err) {
+    $("uploadStatus").className = "status error";
+    $("uploadStatus").textContent = err.message;
+  } finally {
+    $("uploadBtn").disabled = false;
+  }
+});
+
+checkReady();
+</script>
+</body>
+</html>

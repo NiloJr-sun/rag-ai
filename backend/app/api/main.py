@@ -16,12 +16,17 @@ from typing import Annotated, Any
 import httpx
 import psycopg
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
 from app import config
 from app.api.deps import get_connection, get_http_client
 from app.api.schemas import AskRequest, AskResponse, IngestResponse
-from app.pipeline import SUPPORTED_SUFFIXES, answer_question, ingest_text
+from app.pipeline import (
+    SUPPORTED_SUFFIXES,
+    answer_question,
+    ingest_text,
+    source_name,
+)
 from app.rag.chunking import DEFAULT_CHUNK_SIZE
 from app.rag.embeddings import EmbeddingError
 from app.rag.generation import GenerationError
@@ -58,6 +63,19 @@ def _storage_unavailable(request: Request, exc: supabase.StorageError) -> JSONRe
 def _ollama_unavailable(request: Request, exc: Exception) -> JSONResponse:
     """502: an upstream we depend on failed, rather than a bad request."""
     return JSONResponse(status_code=502, content={"detail": str(exc)})
+
+
+UI_PAGE = Path(__file__).with_name("ui.html")
+
+
+@app.get("/", include_in_schema=False)
+def ui() -> HTMLResponse:
+    """A single-page stopgap UI until the Next.js app (T4).
+
+    Served from the API's own origin so the page can call /ask and /documents
+    without any CORS configuration. Read per request so edits show on reload.
+    """
+    return HTMLResponse(UI_PAGE.read_text(encoding="utf-8"))
 
 
 @app.get("/health", tags=["health"], summary="Liveness")
@@ -174,9 +192,10 @@ def upload_document(
     """Chunk, embed and store an uploaded file.
 
     Re-uploading the same filename replaces that document's chunks rather
-    than duplicating them, because ids are derived from the source name.
+    than duplicating them, because ids are derived from the source name --
+    the same bare filename `make ingest` uses, so the two paths agree.
     """
-    filename = file.filename or "upload"
+    filename = source_name(file.filename or "upload")
     text = _decode_upload(file.file.read(), filename)
     result = ingest_text(
         text, source=filename, conn=conn, client=client, max_size=max_size

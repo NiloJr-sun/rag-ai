@@ -44,6 +44,29 @@ def _match(index: int, content: str, similarity: float = 0.7) -> ChunkMatch:
 # --- uploads ----------------------------------------------------------------
 
 
+def test_upload_is_stored_under_the_bare_filename(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Some clients send a path; it must not become part of the identity,
+    or the upload and `make ingest` would store the same file twice."""
+    seen: dict[str, str] = {}
+
+    def fake_ingest(text: str, *, source: str, **kwargs: Any) -> IngestResult:
+        seen["source"] = source
+        return IngestResult(source, "abc123", 1, 0, 0.1)
+
+    monkeypatch.setattr(main, "ingest_text", fake_ingest)
+
+    response = client.post(
+        "/documents",
+        files={"file": ("uploads/2026/notes.md", b"Some prose.", "text/markdown")},
+    )
+
+    assert response.status_code == 201
+    assert seen["source"] == "notes.md"
+    assert response.json()["source"] == "notes.md"
+
+
 def test_upload_stores_the_document(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -14,7 +14,7 @@ import argparse
 from pathlib import Path
 
 import httpx
-from app.pipeline import find_documents, ingest_file
+from app.pipeline import DuplicateSourceError, find_documents, ingest_file
 from app.rag.chunking import DEFAULT_CHUNK_SIZE
 from app.rag.embeddings import DEFAULT_TIMEOUT_SECONDS
 from app.storage import supabase
@@ -34,7 +34,10 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    documents = find_documents(args.target)
+    try:
+        documents = find_documents(args.target)
+    except DuplicateSourceError as exc:
+        raise SystemExit(str(exc)) from exc
     if not documents:
         raise SystemExit(f"No .txt or .md files found at {args.target}")
 

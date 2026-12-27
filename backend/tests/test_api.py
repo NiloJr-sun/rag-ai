@@ -50,6 +50,18 @@ def test_docs_are_served(client: TestClient) -> None:
     assert client.get("/docs").status_code == 200
 
 
+def test_ui_page_is_served_at_root_and_calls_the_api(client: TestClient) -> None:
+    response = client.get("/")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/html")
+    # The page is only useful if it talks to the real routes.
+    assert "fetch(path" in response.text
+    assert '"/ask"' in response.text
+    assert '"/documents"' in response.text
+    # An implementation detail of the page, kept out of the API contract.
+    assert "/" not in client.get("/openapi.json").json()["paths"]
+
+
 def test_config_endpoint_never_leaks_the_connection_string(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
