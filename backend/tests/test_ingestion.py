@@ -7,11 +7,20 @@ transport.
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
 
+from app import pipeline
 from app.config import DEFAULT_TOP_K, ConfigError, top_k
+from app.pipeline import (
+    DuplicateSourceError,
+    IngestResult,
+    find_documents,
+    source_name,
+)
 from app.rag.chunking import (
     Chunk,
     chunk_document,
@@ -143,3 +152,64 @@ def test_a_nonsense_top_k_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("RETRIEVAL_TOP_K", "0")
     with pytest.raises(ConfigError, match="must be positive"):
         top_k()
+
+
+# --- source identity ---------------------------------------------------------
+#
+# A document's id is derived from its source name, so every way in must agree
+# on that name or the same file is stored twice.
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "sample.txt",
+        "data/samples/sample.txt",
+        "/abs/data/sample.txt",
+        r"C:\docs\sample.txt",
+    ],
+)
+def test_source_name_is_the_bare_filename(name: str) -> None:
+    assert source_name(name) == "sample.txt"
+
+
+def test_ingest_file_stores_under_the_filename_however_the_path_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "data").mkdir()
+    file = tmp_path / "data" / "sample.txt"
+    file.write_text(TEXT)
+    monkeypatch.chdir(tmp_path)
+
+    seen: list[str] = []
+
+    def fake_ingest_text(text: str, *, source: str, **kwargs: Any) -> IngestResult:
+        seen.append(source)
+        return IngestResult(source, document_id_for(source), 1, 0, 0.0)
+
+    monkeypatch.setattr(pipeline, "ingest_text", fake_ingest_text)
+    for path in [Path("data/sample.txt"), Path("./data/sample.txt"), file]:
+        pipeline.ingest_file(path, conn=None)  # type: ignore[arg-type]
+
+    # Same identity as an upload of the same file, which only has "sample.txt".
+    assert seen == ["sample.txt"] * 3
+
+
+def test_find_documents_refuses_two_files_with_the_same_name(tmp_path: Path) -> None:
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    (tmp_path / "a" / "notes.md").write_text("one")
+    (tmp_path / "b" / "notes.md").write_text("two")
+    (tmp_path / "other.txt").write_text("three")
+
+    with pytest.raises(DuplicateSourceError, match="notes.md"):
+        find_documents(tmp_path)
+
+
+def test_find_documents_still_finds_distinct_names(tmp_path: Path) -> None:
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "one.md").write_text("one")
+    (tmp_path / "two.txt").write_text("two")
+    (tmp_path / "skip.toml").write_text("no")
+
+    assert [p.name for p in find_documents(tmp_path)] == ["one.md", "two.txt"]
