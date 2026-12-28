@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Any
 
 import httpx
 import pytest
 
 from app.rag.generation import (
     DEFAULT_NUM_CTX,
+    MAX_HISTORY_TURNS,
+    MAX_REWRITE_CHARS,
     GenerationError,
+    Turn,
     build_context,
     generate_answer,
+    rewrite_question,
 )
 from app.storage.supabase import ChunkMatch
 
@@ -199,3 +204,153 @@ def test_a_non_dict_error_body_is_survivable() -> None:
     with _client(handler) as client:
         with pytest.raises(GenerationError, match="503"):
             generate_answer("q", [_match(0, "c")], client=client)
+
+
+# --- conversation history ---------------------------------------------------
+
+
+def test_history_is_replayed_before_the_current_question() -> None:
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = httpx.Response(200, content=request.content).json()
+        return _reply("ok")
+
+    history = [
+        Turn(question="How do I cook pasta?", answer="Boil water [1]."),
+        Turn(question="What sauce?", answer="Tomato or pesto [2]."),
+    ]
+    with _client(handler) as client:
+        generate_answer(
+            "And the water?", [_match(0, "c")], client=client, history=history
+        )
+
+    body = seen["body"]
+    assert isinstance(body, dict)
+    roles = [message["role"] for message in body["messages"]]
+    assert roles == ["system", "user", "assistant", "user", "assistant", "user"]
+    assert body["messages"][-1]["content"] == "And the water?"
+    assert body["messages"][1]["content"] == "How do I cook pasta?"
+
+
+def test_history_is_capped_so_the_prompt_cannot_grow_without_bound() -> None:
+    """Ollama truncates an oversized prompt silently, so the cap is the guard."""
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = httpx.Response(200, content=request.content).json()
+        return _reply("ok")
+
+    history = [Turn(question=f"q{i}", answer=f"a{i}") for i in range(50)]
+    with _client(handler) as client:
+        generate_answer("now", [_match(0, "c")], client=client, history=history)
+
+    body = seen["body"]
+    assert isinstance(body, dict)
+    # system + two messages per remembered turn + the current question
+    assert len(body["messages"]) == 1 + 2 * MAX_HISTORY_TURNS + 1
+    assert body["messages"][1]["content"] == f"q{50 - MAX_HISTORY_TURNS}"
+
+
+def test_only_the_current_turn_carries_context() -> None:
+    """Replaying old chunks would add hundreds of tokens per exchange."""
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = httpx.Response(200, content=request.content).json()
+        return _reply("ok")
+
+    history = [Turn(question="earlier", answer="an earlier answer")]
+    with _client(handler) as client:
+        generate_answer(
+            "now", [_match(0, "current chunk")], client=client, history=history
+        )
+
+    body = seen["body"]
+    assert isinstance(body, dict)
+    assert "current chunk" in body["messages"][0]["content"]
+    assert sum("current chunk" in m["content"] for m in body["messages"]) == 1
+
+
+def test_no_history_produces_the_original_two_message_prompt() -> None:
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = httpx.Response(200, content=request.content).json()
+        return _reply("ok")
+
+    with _client(handler) as client:
+        generate_answer("q", [_match(0, "c")], client=client)
+
+    body = seen["body"]
+    assert isinstance(body, dict)
+    assert [m["role"] for m in body["messages"]] == ["system", "user"]
+
+
+# --- question rewriting (HyDE) ----------------------------------------------
+
+
+def test_no_history_means_no_rewrite_and_no_call() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("must not call Ollama when there is nothing to resolve")
+
+    with _client(handler) as client:
+        assert rewrite_question("standalone?", [], client=client) == "standalone?"
+
+
+def test_a_follow_up_is_rewritten() -> None:
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = httpx.Response(200, content=request.content).json()
+        return _reply('  "Cats have a reflective layer behind their retinas."  ')
+
+    history = [
+        Turn(question="a fact about elephants?", answer="They recognise themselves.")
+    ]
+    with _client(handler) as client:
+        rewritten = rewrite_question("How about for cats?", history, client=client)
+
+    assert rewritten == "Cats have a reflective layer behind their retinas."
+    body = seen["body"]
+    assert isinstance(body, dict)
+    # the prior turn must reach the rewriter, or "for cats" resolves to nothing
+    assert "elephants" in body["messages"][1]["content"]
+    assert "How about for cats?" in body["messages"][1]["content"]
+
+
+def test_a_failed_rewrite_falls_back_to_the_question() -> None:
+    """A worse search beats no answer at all."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    history = [Turn(question="q", answer="a")]
+    with _client(handler) as client:
+        assert rewrite_question("How about cats?", history, client=client) == (
+            "How about cats?"
+        )
+
+
+def test_an_essay_instead_of_a_sentence_is_rejected() -> None:
+    """Models sometimes explain themselves; that is not a search query."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _reply("x" * (MAX_REWRITE_CHARS + 1))
+
+    history = [Turn(question="q", answer="a")]
+    with _client(handler) as client:
+        assert rewrite_question("How about cats?", history, client=client) == (
+            "How about cats?"
+        )
+
+
+def test_an_empty_rewrite_falls_back() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _reply("   ")
+
+    history = [Turn(question="q", answer="a")]
+    with _client(handler) as client:
+        assert rewrite_question("How about cats?", history, client=client) == (
+            "How about cats?"
+        )

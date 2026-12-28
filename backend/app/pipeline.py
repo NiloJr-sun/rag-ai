@@ -8,7 +8,8 @@ which has a path on disk.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import httpx
@@ -16,7 +17,7 @@ import psycopg
 
 from app.rag.chunking import DEFAULT_CHUNK_SIZE, chunk_document, content_hash
 from app.rag.embeddings import embed_chunks
-from app.rag.generation import Answer, generate_answer
+from app.rag.generation import Answer, Turn, generate_answer, rewrite_question
 from app.rag.retrieval import search
 from app.storage import supabase
 
@@ -175,12 +176,24 @@ def answer_question(
     conn: psycopg.Connection,
     client: httpx.Client | None = None,
     top_k: int | None = None,
+    history: Sequence[Turn] = (),
 ) -> Answer:
     """The query half of the loop: question -> retrieve -> answer.
 
     ``top_k`` is passed through untouched, so an explicit 0 reaches
     search_chunks and is rejected there rather than being mistaken for
     "unspecified" and silently replaced by the default.
+
+    With history present, the question is first rewritten to stand on its
+    own before being embedded. Retrieval matches words, not intent: "How
+    about for cats?" is mostly function words, and searching it verbatim
+    returns chunks about whatever else the corpus holds. The model still
+    sees the original question and the full history -- only the search uses
+    the rewrite.
     """
-    matches = search(conn, question, top_k=top_k, client=client)
-    return generate_answer(question, matches, client=client)
+    search_query = rewrite_question(question, history, client=client)
+    matches = search(conn, search_query, top_k=top_k, client=client)
+    answer = generate_answer(question, matches, client=client, history=history)
+    if search_query != question:
+        answer = replace(answer, search_query=search_query)
+    return answer

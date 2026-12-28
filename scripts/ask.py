@@ -18,7 +18,12 @@ import httpx
 import psycopg
 from app.pipeline import answer_question
 from app.rag.embeddings import EmbeddingError
-from app.rag.generation import DEFAULT_TIMEOUT_SECONDS, GenerationError
+from app.rag.generation import (
+    DEFAULT_TIMEOUT_SECONDS,
+    MAX_HISTORY_TURNS,
+    GenerationError,
+    Turn,
+)
 from app.rag.retrieval import SimilarityError
 from app.storage import supabase
 
@@ -39,8 +44,26 @@ def ask(
     client: httpx.Client,
     top_k: int | None,
     show_chunks: bool,
+    history: list[Turn] | None = None,
 ) -> None:
-    answer = answer_question(question, conn=conn, client=client, top_k=top_k)
+    """Answer one question, recording the exchange in ``history`` if given.
+
+    History lives in this list for the life of the process and nothing more:
+    quitting forgets the conversation. Persisting it is T4.6.
+    """
+    answer = answer_question(
+        question,
+        conn=conn,
+        client=client,
+        top_k=top_k,
+        history=history or (),
+    )
+    if history is not None:
+        history.append(Turn(question=question, answer=answer.text))
+
+    if answer.search_query:
+        # Worth seeing: it explains why a follow-up found what it found.
+        print(f"\n(searched for: {' '.join(answer.search_query.split())[:78]})")
 
     print(f"\n{answer.text}\n")
 
@@ -80,6 +103,11 @@ def main() -> None:
     parser.add_argument(
         "--show-chunks", action="store_true", help="print the retrieved text too"
     )
+    parser.add_argument(
+        "--no-history",
+        action="store_true",
+        help="treat every question independently (interactive mode only)",
+    )
     args = parser.parse_args()
 
     with (
@@ -104,7 +132,26 @@ def main() -> None:
                 raise SystemExit(f"error: {exc}") from exc
             return
 
+        history: list[Turn] | None = None if args.no_history else []
+        if history is not None:
+            print(
+                f"remembering the last {MAX_HISTORY_TURNS} exchanges."
+                " /clear forgets them, /history shows them."
+            )
+
         for question in questions_from_stdin():
+            if history is not None and question in ("/clear", "/history"):
+                if question == "/clear":
+                    history.clear()
+                    print("history cleared")
+                else:
+                    for turn in history:
+                        print(f"  Q {turn.question}")
+                        print(f"  A {' '.join(turn.answer.split())[:70]}...")
+                    if not history:
+                        print("  (empty)")
+                continue
+
             # One bad question must not end the session: the loop exists to
             # keep the model warm between questions, and a timeout or a
             # restarted Ollama should cost you that question, not the rest.
@@ -115,6 +162,7 @@ def main() -> None:
                     client=client,
                     top_k=args.top_k,
                     show_chunks=args.show_chunks,
+                    history=history,
                 )
             except ASK_ERRORS as exc:
                 print(f"\nerror: {exc}")

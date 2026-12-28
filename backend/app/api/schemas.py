@@ -80,6 +80,13 @@ class AskResponse(BaseModel):
     seconds: float
     prompt_tokens: int
     response_tokens: int
+    search_query: str | None = Field(
+        default=None,
+        description=(
+            "What retrieval searched for, when a follow-up was rewritten to "
+            "stand on its own. Null when the question was searched as asked."
+        ),
+    )
 
     @classmethod
     def from_answer(cls, answer: Answer) -> AskResponse:
@@ -90,4 +97,5 @@ class AskResponse(BaseModel):
             seconds=round(answer.seconds, 3),
             prompt_tokens=answer.prompt_tokens,
             response_tokens=answer.response_tokens,
+            search_query=answer.search_query or None,
         )

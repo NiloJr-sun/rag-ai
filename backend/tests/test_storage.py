@@ -191,12 +191,15 @@ def test_search_rejects_a_useless_top_k(conn: psycopg.Connection) -> None:
         supabase.search_chunks(conn, [0.0] * 768, top_k=0)
 
 
-def test_a_zero_vector_is_unsearchable(conn: psycopg.Connection) -> None:
-    """pgvector's cosine index cannot place a vector with no direction.
+def test_a_zero_vector_never_outranks_a_real_one(conn: psycopg.Connection) -> None:
+    """A vector with no direction has no meaningful cosine distance.
 
-    Such a row is stored happily and then never returned by a search, at any
-    top_k. app.rag.retrieval.cosine_similarity rejects zero vectors outright
-    for the same reason.
+    pgvector stores it happily. Whether a search returns it at all depends on
+    the query plan -- an HNSW index scan cannot place it, while a sequential
+    scan sorts its NaN distance last -- so the guarantee worth asserting is
+    only that it never beats a real match.
+    app.rag.retrieval.cosine_similarity rejects zero vectors outright rather
+    than leaving this to chance.
     """
     embedded = _embedded()
     document_id = embedded[0].chunk.document_id
@@ -213,4 +216,7 @@ def test_a_zero_vector_is_unsearchable(conn: psycopg.Connection) -> None:
     assert supabase.count_chunks(conn, document_id) == 2
     matches = supabase.search_chunks(conn, embedded[1].embedding, top_k=50)
     ours = [m.chunk_index for m in matches if m.document_id == document_id]
-    assert ours == [1], "the zeroed chunk must be stored yet unreachable"
+
+    assert ours[0] == 1, "the exact match must win"
+    if len(ours) > 1:
+        assert ours[1] == 0, "the zeroed chunk, if returned at all, comes after"
